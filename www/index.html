@@ -369,6 +369,41 @@ html,body{overflow-x:hidden}
 .tmeta .tag{cursor:pointer}
 @media (max-width:900px){ .zgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px} .ztile{border-radius:18px;padding:14px 14px 13px} .ztile .zt{font-size:20px} .ztile .zn{font-size:13.5px} .ztile .zm{font-size:12px} .ztitle{font-size:30px} }
 
+
+/* v7: routines, fitness, zone widget, blocks */
+.blockask{display:flex;align-items:center;gap:16px;flex-wrap:wrap;background:var(--warn-soft);border-radius:16px;padding:14px 18px;margin-bottom:14px}
+.blockask b{display:block;font-size:15px;color:var(--warn)}
+.blockask span{font-size:16px}
+.blockask .row{margin-left:auto}
+.blockask .btn{height:38px}
+.zlist{list-style:none;margin:0;padding:0}
+.zli{display:flex;align-items:baseline;gap:10px;padding:7px 4px;border-radius:10px;cursor:pointer;font-size:16px}
+.zli:hover{background:var(--sel)}
+.zsq{flex:none;width:11px;height:11px;border-radius:3px;background:var(--zc);transform:translateY(1px)}
+.zlt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.zli>span:last-child:not(.zlt){font-size:13px;color:var(--muted);white-space:nowrap}
+.zli .od{color:var(--warn) !important}
+.zmore{font-size:13.5px;color:var(--zc);padding:2px 4px 8px 25px;cursor:pointer;font-weight:500}
+.ztile>*{flex:none}
+.ztile .zlinks{display:flex;gap:6px;margin:6px 0}
+.ztile .zlinks a{font-size:13px;color:#fff;background:rgba(255,255,255,.18);padding:3px 10px;border-radius:999px;text-decoration:none;font-weight:500;min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ztile .zlinks a:hover{background:rgba(255,255,255,.3)}
+.ztile{outline-offset:3px}
+.ztile:has(.zlinks) .zt{-webkit-line-clamp:2}
+.chip.day{min-width:38px;text-align:center;padding:7px 0}
+.rdays{display:flex;gap:5px}
+.rd{width:18px;height:18px;border-radius:5px;background:var(--line)}
+.rd.off{background:transparent;border:1px dashed var(--line)}
+.rd.on{background:var(--accent)}
+.chart{width:100%;height:auto;display:block;margin:4px 0 6px}
+.chart .grid{stroke:var(--line);stroke-width:1}
+.chart text{font-size:11px;fill:var(--muted);font-family:inherit}
+.chart .pt{fill:var(--zc,var(--accent));opacity:.35}
+.chart .ma{fill:none;stroke:var(--zc,var(--accent));stroke-width:2.5;stroke-linejoin:round;stroke-linecap:round}
+.fit .row{gap:10px;align-items:center}
+.todo.routine .check{border-radius:7px}
+.todo.routine.done .check{background:var(--accent);border-color:var(--accent)}
+@media (max-width:900px){ .blockask .row{margin-left:0} .ztile .zlinks a{font-size:12px} }
 .mobonly{display:none}
 @media (max-width:900px){.mobonly{display:block}}
 
@@ -406,6 +441,7 @@ html,body{overflow-x:hidden}
     <ul>
       <li>Type, press Enter — it’s saved. Optional fields appear after; ignore them and keep going.</li>
       <li>Plain text → Inbox. With a day → to-do. With a time → appointment (also added to Google Calendar). Start with <span class="ex">idea:</span> → idea. <span class="kbd">Tab</span> changes the type before saving.</li>
+      <li>Deadlines: <span class="ex">entro venerdì</span> / <span class="ex">by fri</span>. Duration without a time = estimate: <span class="ex">30m</span>, <span class="ex">2h</span>. Routines: <span class="ex">ogni giorno</span>, <span class="ex">weekdays</span>, <span class="ex">ogni lunedì</span>.</li>
       <li><span class="ex">Review draft fri #simp !</span> · <span class="ex">Call Alon tomorrow 15:00</span> · <span class="ex">idea: SR with replay #project12</span></li>
       <li>Dates: today, tomorrow, mon…sun, next week, in 3 days, 21/11 — or oggi, domani, venerdì, alle 15. <span class="ex">!</span> priority, <span class="ex">#name</span> puts it in a zone — a few letters are enough (“#simp” → Simplicity paper).</li>
     </ul>

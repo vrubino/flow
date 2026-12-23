@@ -50,7 +50,7 @@ function parseQuick(raw, now = new Date()) {
   raw = raw.replace(/^\s*(idea|idee|i)\s*:\s*/i, () => { idea = true; return ''; });
   let s = ' ' + raw.replace(/\s+/g, ' ').trim() + ' ';
   const today = startOfDay(now);
-  let due = null, sh = null, sm = 0, eh = null, em = 0, dur = null, prio = false, allDay = false;
+  let due = null, sh = null, sm = 0, eh = null, em = 0, dur = null, prio = false, allDay = false, dlFlag = false, rp = null;
   const tags = [];
   const take = (re, fn) => { s = s.replace(re, (...m) => (fn(...m) === false ? m[0] : ' ')); };
   const to24 = (h, ap) => { h = +h; if (ap) { ap = ap.toLowerCase(); if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; } return h; };
@@ -58,6 +58,11 @@ function parseQuick(raw, now = new Date()) {
   take(/\s#([\p{L}\p{N}_-]+)(?=\s)/gu, (_, t) => { tags.push(t); });
   take(/\s!{1,3}(?=\s)/, () => { prio = true; });
   take(/\s(all[- ]day|tutto il giorno)(?=\s)/i, () => { allDay = true; });
+  take(/\s(ogni giorno|tutti i giorni|ogni mattina|ogni sera|every day|everyday|daily)(?=\s)/i, () => { rp = [0, 1, 2, 3, 4, 5, 6]; });
+  take(/\s(nei giorni feriali|giorni feriali|ogni giorno feriale|weekdays|every weekday)(?=\s)/i, () => { rp = [1, 2, 3, 4, 5]; });
+  take(/\s(?:ogni|every|each) (sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|luned[iì]|marted[iì]|mercoled[iì]|gioved[iì]|venerd[iì]|sabato|domenica)(?=\s)/i, (_, w) => {
+    const wd = WD[w.toLowerCase().replace('ì', 'i')]; if (wd === undefined) return false; rp = [...new Set([...(rp || []), wd])]; });
+  take(/\s(entro(?: il)?|by|deadline:?|scadenza:?|scade(?: il)?)(?=\s)/i, () => { dlFlag = true; });
   const pre = '(?:on |il |lo |next |prossimo |prossima |entro |by )?';
   take(new RegExp('\\s' + pre + '(dopodomani)(?=\\s)', 'i'), () => { due = addDays(today, 2); });
   take(new RegExp('\\s' + pre + '(today|tod|oggi|tonight|stasera)(?=\\s)', 'i'), () => { due = today; });
@@ -101,8 +106,11 @@ function parseQuick(raw, now = new Date()) {
     if (eh !== null) { end = new Date(due); end.setHours(eh, em, 0, 0); if (end <= start) end = new Date(end.getTime() + DAY); }
     else end = new Date(start.getTime() + (dur || 60) * 6e4);
   }
-  const kind = idea ? 'idea' : (sh !== null || allDay) ? 'appt' : (due || prio) ? 'todo' : 'inbox';
-  return { title, due, start, end, allDay: allDay && sh === null, prio, tags, dur, kind, wantsEvent: sh !== null || allDay };
+  let deadline = null, est = null;
+  if (dlFlag && due && sh === null) { deadline = due; due = null; }
+  if (sh === null && dur) est = dur;
+  const kind = idea ? 'idea' : rp ? 'routine' : (sh !== null || allDay) ? 'appt' : (due || prio || deadline || est) ? 'todo' : 'inbox';
+  return { title, due, start, end, allDay: allDay && sh === null, prio, tags, dur, kind, deadline, est, rep: rp, wantsEvent: sh !== null || allDay };
 }
 
 /* ---------- state ---------- */
@@ -364,6 +372,9 @@ function capture(raw) {
   const z = p.tags.length ? resolveZone(p.tags[0]) : null;
   const t = { id: uid(), title: p.title, kind, done: false, tags: z ? [z] : [], prio: !!p.prio, createdAt: Date.now() };
   if (p.due) t.due = ymd(p.due);
+  if (p.deadline) t.deadline = ymd(p.deadline);
+  if (p.est && kind !== 'appt') t.est = p.est;
+  if (kind === 'routine') Object.assign(t, { rep: p.rep || [0, 1, 2, 3, 4, 5, 6], doneDates: {}, due: null });
   if (kind === 'appt') Object.assign(t, p.start ? { due: ymd(p.start), start: hm(p.start), end: hm(p.end), allDay: false }
     : p.allDay ? { due: t.due || todayYmd(), allDay: true } : toAppt(t));
   put(t);
@@ -425,6 +436,7 @@ function toAppt(t) {
 function setKind(id, k) {
   const t = S.todos.find(x => x.id === id); if (!t || kindOf(t) === k) return;
   if (k === 'appt') { patch(id, toAppt(t)); syncAppt(id); return; }
+  if (k === 'routine') { patch(id, { kind: 'routine', rep: t.rep || [0, 1, 2, 3, 4, 5, 6], doneDates: t.doneDates || {}, due: null, start: null, end: null }); return; }
   const p = { kind: k };
   if (isAppt(t)) { p.start = null; p.end = null; p.allDay = null; if (t.onCal) toast('It’s still on Google Calendar — delete it there if you don’t need it.'); }
   patch(id, p);
@@ -490,7 +502,7 @@ function zoneColor(name) { const d = S.zones[zoneKey(name)]; return (d && d.colo
 function freshColor() { const used = new Set(Object.values(S.zones).map(z => z && z.color)); return ZPAL.find(c => !used.has(c)) || ZPAL[Object.keys(S.zones).length % ZPAL.length]; }
 function findZone(tag) {
   const n = znorm(tag), all = folders(); if (!n) return null;
-  return all.find(z => znorm(z) === n) || (n.length >= 3 ? (m => m.length === 1 ? m[0] : null)(all.filter(z => znorm(z).startsWith(n))) : null);
+  return all.find(z => znorm(z) === n) || (n.length >= 2 ? (m => m.length === 1 ? m[0] : null)(all.filter(z => znorm(z).startsWith(n))) : null);
 }
 function resolveZone(tag) {
   const ex = findZone(tag); if (ex) return ex;
@@ -515,6 +527,7 @@ function zonesList() {
     if (k === 'idea') z.ideas++;
     else if (k === 'todo') { if (t.done) z.done++; else { z.open++; if (t.due && (!z.next || t.due < z.next.due)) z.next = t; } }
     else if (k === 'inbox') z.open++;
+    else if (k === 'routine') z.routines = (z.routines || 0) + 1;
   }));
   return [...m.values()].sort((a, b) => b.open - a.open || b.last - a.last || a.slug.localeCompare(b.slug));
 }
@@ -553,11 +566,13 @@ function zonesHTML() {
   const zs = zonesList(), c = counts();
   return `<div class="lbl">Zones${zs.length ? ` · ${zs.length}` : ''}</div>
     <div class="zgrid">${zs.map(z => {
-      const d = zoneDoc(z.slug) || {}, nres = (d.links || []).length + (d.snippets || []).length, tot = z.open + z.done;
-      return `<button class="ztile" data-act="zone" data-z="${esc(z.slug)}" ${zstyle(z.slug)}><span class="zt">${esc(z.slug)}</span>
-        <span class="zfoot">${z.next ? `<span class="zn">→ ${esc(z.next.title)}</span>` : ''}
-        <span class="zm">${z.open} open${z.ideas ? ` · ${z.ideas} idea${z.ideas > 1 ? 's' : ''}` : ''}${nres ? ` · ${nres} link${nres > 1 ? 's' : ''}` : ''}</span>
-        ${tot ? `<span class="zbar"><b style="width:${Math.round(z.done / tot * 100)}%"></b></span>` : ''}</span></button>`;
+      const d = zoneDoc(z.slug) || {}, links = d.links || [], tot = z.open + z.done, fit = isFitness(z.slug);
+      const lm = fit ? measures().filter(x => x.weight).pop() : null;
+      return `<div class="ztile" role="button" tabindex="0" data-act="zone" data-z="${esc(z.slug)}" ${zstyle(z.slug)}><span class="zt">${esc(z.slug)}</span>
+        ${links.length ? `<span class="zlinks">${links.slice(0, 3).map(l => `<a href="${esc(l.url)}" target="_blank" rel="noopener" data-act="noop">${esc(l.label || host(l.url))} ↗</a>`).join('')}</span>` : ''}
+        <span class="zfoot">${fit && lm ? `<span class="zn">${lm.weight} kg · ${esc(dayLabel(lm.date).toLowerCase())}</span>` : z.next ? `<span class="zn">→ ${esc(z.next.title)}</span>` : ''}
+        <span class="zm">${z.open} open${z.ideas ? ` · ${z.ideas} idea${z.ideas > 1 ? 's' : ''}` : ''}</span>
+        ${tot ? `<span class="zbar"><b style="width:${Math.round(z.done / tot * 100)}%"></b></span>` : ''}</span></div>`;
     }).join('')}
     <div class="ztile znew"><input class="zin" id="newZone" placeholder="+ New zone"></div></div>
     ${zs.length ? '' : '<p class="empty">A zone is an area of your work — a paper, the cluster, supervision. It keeps its tasks, ideas, links and commands together, so switching costs one tap.</p>'}
@@ -568,7 +583,8 @@ function zoneHTML() {
   const items = S.todos.filter(t => (t.tags || []).includes(slug));
   const td = todayYmd();
   const appts = items.filter(t => isAppt(t) && t.due >= td).sort((a, b) => apptRange(a).s - apptRange(b).s);
-  const open = items.filter(t => !['idea', 'appt'].includes(kindOf(t)) && !t.done).sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : (a.due || '9999') > (b.due || '9999') ? 1 : (b.prio - a.prio) || (a.createdAt - b.createdAt));
+  const routinesZ = items.filter(isRoutine);
+  const open = items.filter(t => ['todo', 'inbox'].includes(kindOf(t)) && !t.done).sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : (a.due || '9999') > (b.due || '9999') ? 1 : (b.prio - a.prio) || (a.createdAt - b.createdAt));
   const done = items.filter(t => isTask(t) && t.done), ideas = items.filter(t => kindOf(t) === 'idea');
   const links = d.links || [], snips = d.snippets || [], tot = open.length + done.length;
   const left = `<div class="sec"><div class="lbl">Links</div>
@@ -586,12 +602,14 @@ function zoneHTML() {
       ${tot ? `<div class="bigbar zb"><b style="width:${Math.round(done.length / tot * 100)}%"></b></div>` : ''}
       ${open.length ? `<ul class="list">${open.map(todoRow).join('')}</ul>` : '<p class="empty" style="padding:8px 0">No open tasks here.</p>'}
       <input class="sh-in" id="zTask" placeholder="Add a to-do — e.g. “draft intro fri”" style="margin-top:8px"></div>
+    ${routinesZ.length ? `<div class="sec"><div class="lbl">Routines</div><ul class="list">${routinesZ.map(routineRow).join('')}</ul></div>` : ''}
     ${appts.length ? `<div class="sec"><div class="lbl">Appointments</div><ul class="timeline">${appts.slice(0, 8).map(t => { const r = apptRange(t); return `<li class="ev" data-act="open" data-id="${esc(t.id)}"><span class="evtime">${r.allDay ? '—' : t.start}</span><span class="evtitle">${esc(t.title)}<small>${esc(dayLabel(t.due))}${r.allDay ? ' · all day' : ' · until ' + t.end}</small></span></li>`; }).join('')}</ul></div>` : ''}
     ${ideas.length ? `<div class="sec"><div class="lbl">Ideas</div>${ideas.map(t => `<div class="idea" data-act="open" data-id="${esc(t.id)}"><div class="it">${esc(t.title)}</div>${t.body ? `<div class="ib">${esc(t.body)}</div>` : ''}</div>`).join('')}</div>` : ''}`;
   const col = zoneColor(slug);
   return `<div class="zhead" style="--zc:${col}"><button class="back" data-act="view" data-view="zones">← Zones</button>
       <div class="zrow"><input class="ztitle" id="zName" value="${esc(slug)}" aria-label="Zone name"><button class="btn danger" data-act="zdelete">Delete</button></div>
       <div class="swatches">${ZPAL.map(c => `<button class="sw${c === col ? ' on' : ''}" style="background:${c}" data-act="zcolor" data-c="${c}" aria-label="Colour"></button>`).join('')}</div></div>
+    ${isFitness(slug) ? `<div style="--zc:${col}">${fitnessHTML()}${S.settings.weighIn === false ? '<button class="more" data-act="weighon" style="margin-bottom:18px">Ask for the weigh-in in the morning review again</button>' : ''}</div>` : ''}
     <div class="split zsplit" style="--zc:${col}"><div>${left}</div><div>${right}</div></div>`;
 }
 function zoneKeydown(e) {
@@ -613,8 +631,11 @@ function zoneKeydown(e) {
   if (id === 'zTask') {
     e.preventDefault(); if (!v) return;
     const p = parseQuick(v); if (!p.title) return;
-    const t = { id: uid(), title: p.title, kind: p.start ? 'appt' : 'todo', done: false, tags: [S.zoneId], prio: !!p.prio, createdAt: Date.now() };
+    const t = { id: uid(), title: p.title, kind: p.start ? 'appt' : p.rep ? 'routine' : 'todo', done: false, tags: [S.zoneId], prio: !!p.prio, createdAt: Date.now() };
     if (p.due) t.due = ymd(p.due);
+    if (p.deadline) t.deadline = ymd(p.deadline);
+    if (p.est && !p.start) t.est = p.est;
+    if (p.rep) Object.assign(t, { rep: p.rep, doneDates: {}, due: null });
     if (p.start) Object.assign(t, { due: ymd(p.start), start: hm(p.start), end: hm(p.end), allDay: false });
     put(t, { quiet: true }); if (p.start) syncAppt(t.id); renderNav(); renderMain(); const i = $('#zTask'); if (i) i.focus(); return;
   }
@@ -625,6 +646,140 @@ function zoneChange(e) {
   if (id === 'zNotes') putZone(S.zoneId, { notes: v });
   if (id === 'zMatch') putZone(S.zoneId, { match: v.split(',').map(x => x.trim()).filter(Boolean) });
   if (id === 'zName') renameZone(S.zoneId, v);
+}
+
+/* ---------- deadlines, estimates, routines, fitness ---------- */
+const DOW = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+const WEEK_ORDER = [1, 2, 3, 4, 5, 6, 0];
+const isRoutine = t => kindOf(t) === 'routine';
+const isMeasure = t => kindOf(t) === 'measure';
+const estLabel = m => !m ? '' : m < 60 ? m + 'm' : (m % 60 ? (m / 60).toFixed(1).replace('.0', '') : m / 60) + 'h';
+const dlDays = t => t.deadline ? Math.round((fromYmd(t.deadline) - startOfDay(new Date())) / DAY) : null;
+function dlLabel(t) {
+  const d = dlDays(t); if (d === null) return '';
+  return d < 0 ? `deadline passed ${-d}d ago` : d === 0 ? 'deadline today' : d === 1 ? 'deadline tomorrow' : `deadline ${dayLabel(t.deadline)}`;
+}
+function repLabel(rep) {
+  const r = [...(rep || [])].sort().join('');
+  if (r === '0123456') return 'every day';
+  if (r === '12345') return 'weekdays';
+  if (r === '06') return 'weekends';
+  return WEEK_ORDER.filter(d => (rep || []).includes(d)).map(d => DAYS[d]).join(', ');
+}
+const routineToday = r => (r.rep || []).includes(new Date().getDay());
+function routineStreak(r) {
+  const dd = r.doneDates || {}; let n = 0, d = startOfDay(new Date());
+  if (!dd[ymd(d)]) d = addDays(d, -1);
+  for (let i = 0; i < 120; i++) {
+    if ((r.rep || []).includes(d.getDay())) { if (dd[ymd(d)]) n++; else break; }
+    d = addDays(d, -1);
+  }
+  return n;
+}
+function toggleRoutine(id) {
+  const r = S.todos.find(x => x.id === id); if (!r) return;
+  const td = todayYmd(), dd = { ...(r.doneDates || {}) };
+  if (dd[td]) delete dd[td]; else dd[td] = 1;
+  const keys = Object.keys(dd).sort(); while (keys.length > 120) delete dd[keys.shift()];
+  patch(id, { doneDates: dd });
+}
+function routineRow(r) {
+  const td = todayYmd(), done = !!(r.doneDates || {})[td], st = routineStreak(r), z = (r.tags || [])[0];
+  return `<li class="todo routine${done ? ' done' : ''}" data-id="${esc(r.id)}">
+    <button class="check" data-act="rtoggle" aria-label="${done ? 'Not done' : 'Done today'}"></button>
+    <div class="tbody" data-act="open"><div class="ttitle">${esc(r.title)}</div>
+    <div class="tmeta"><span>↻ ${esc(repLabel(r.rep))}</span>${st >= 2 ? `<span class="sch">${st}-day streak</span>` : ''}${z ? `<span class="tag" data-act="zone" data-z="${esc(z)}" ${zstyle(z)}><span class="zdot"></span>${esc(z)}</span>` : ''}</div></div></li>`;
+}
+/* fitness */
+const measures = () => S.todos.filter(isMeasure).sort((a, b) => a.date < b.date ? -1 : 1);
+const measureOn = d => S.todos.find(t => isMeasure(t) && t.date === d);
+const isFitness = slug => znorm(slug) === 'fitness' || ((zoneDoc(slug) || {}).special === 'fitness');
+function ensureFitnessZone() {
+  const ex = folders().find(isFitness); if (ex) return ex;
+  putZone('Fitness', { special: 'fitness', color: '#1F7A7A' }); return 'Fitness';
+}
+function saveMeasure(date, kg, cm) {
+  const w = parseFloat(String(kg).replace(',', '.')), c = parseFloat(String(cm).replace(',', '.'));
+  if (!(w > 0) && !(c > 0)) { toast('Enter weight or waist'); return false; }
+  ensureFitnessZone();
+  const prev = measureOn(date) || {};
+  put({ id: 'm' + date.replace(/-/g, ''), kind: 'measure', date, weight: w > 0 ? w : prev.weight ?? null, waist: c > 0 ? c : prev.waist ?? null, createdAt: prev.createdAt || Date.now() }, { quiet: true });
+  if (S.settings.weighIn === undefined) saveSettings({ weighIn: true });
+  render(); toast(`Saved · ${w > 0 ? w + ' kg' : ''}${w > 0 && c > 0 ? ' · ' : ''}${c > 0 ? c + ' cm' : ''}`);
+  return true;
+}
+const weighWanted = () => S.settings.weighIn !== false;
+function weighRow() {
+  const m = measureOn(todayYmd());
+  return `<li class="todo routine${m ? ' done' : ''}"><button class="check" data-act="weigh" aria-label="Weigh-in"></button>
+    <div class="tbody" data-act="weigh"><div class="ttitle">Weigh-in</div><div class="tmeta">${m ? `<span>${[m.weight && m.weight + ' kg', m.waist && m.waist + ' cm'].filter(Boolean).join(' · ')}</span>` : '<span>weight & waist</span>'}</div></div></li>`;
+}
+function openWeigh(anchor) {
+  const td = todayYmd(), m = measureOn(td) || {}, last = measures().filter(x => x.date < td).pop() || {};
+  const p = openPop(`<h3>Weigh-in</h3><div class="pmeta">${last.date ? `Last: ${[last.weight && last.weight + ' kg', last.waist && last.waist + ' cm'].filter(Boolean).join(' · ')} (${dayLabel(last.date).toLowerCase()})` : 'Morning, before breakfast, is most consistent.'}</div>
+    <div class="prow"><input id="wKg" type="number" inputmode="decimal" step="0.1" placeholder="kg" value="${m.weight ?? ''}"><input id="wCm" type="number" inputmode="decimal" step="0.5" placeholder="waist cm" value="${m.waist ?? ''}"></div>
+    <div class="pacts"><button class="btn" data-x="cancel">Cancel</button><button class="btn primary" data-x="go">Save</button></div>`, anchor);
+  const go = () => { if (saveMeasure(td, p.querySelector('#wKg').value, p.querySelector('#wCm').value)) closePop(); };
+  p.querySelector('[data-x=go]').addEventListener('click', go);
+  p.querySelector('[data-x=cancel]').addEventListener('click', closePop);
+  p.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+  setTimeout(() => p.querySelector('#wKg').focus(), 30);
+}
+function lineChart(points, unit) {
+  if (!points.length) return '<p class="empty" style="padding:8px 0">No data yet.</p>';
+  const w = 560, h = 170, L = 38, R = 10, T = 12, B = 24;
+  const xs = points.map(p => p.t), vs = points.map(p => p.v);
+  const x0 = Math.min(...xs), x1 = Math.max(Math.max(...xs), x0 + 6 * DAY);
+  let v0 = Math.min(...vs), v1 = Math.max(...vs); if (v1 - v0 < 1) { v0 -= .5; v1 += .5; }
+  const pv = (v1 - v0) * .15; v0 -= pv; v1 += pv;
+  const X = t => L + (t - x0) / (x1 - x0) * (w - L - R), Y = v => T + (1 - (v - v0) / (v1 - v0)) * (h - T - B);
+  const ma = points.map(p => { const win = points.filter(q => q.t <= p.t && p.t - q.t < 7 * DAY); return { t: p.t, v: win.reduce((s, q) => s + q.v, 0) / win.length }; });
+  const path = ma.map((p, i) => (i ? 'L' : 'M') + X(p.t).toFixed(1) + ',' + Y(p.v).toFixed(1)).join(' ');
+  const ticks = [v0 + (v1 - v0) * .15, (v0 + v1) / 2, v1 - (v1 - v0) * .15];
+  const fd = t => { const d = new Date(t); return d.getDate() + ' ' + MON[d.getMonth()]; };
+  return `<svg class="chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${unit} over time">
+    ${ticks.map(v => `<line x1="${L}" x2="${w - R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" class="grid"/><text x="${L - 6}" y="${(Y(v) + 4).toFixed(1)}" text-anchor="end">${v.toFixed(1)}</text>`).join('')}
+    ${points.map(p => `<circle cx="${X(p.t).toFixed(1)}" cy="${Y(p.v).toFixed(1)}" r="3.5" class="pt"/>`).join('')}
+    <path d="${path}" class="ma"/>
+    <text x="${L}" y="${h - 6}">${fd(x0)}</text><text x="${w - R}" y="${h - 6}" text-anchor="end">${fd(Math.max(...xs))}</text></svg>`;
+}
+function fitnessHTML() {
+  const ms = measures(), td = todayYmd(), m = measureOn(td) || {}, since = Date.now() - 90 * DAY;
+  const pts = k => ms.filter(x => x[k] > 0 && fromYmd(x.date).getTime() >= since).map(x => ({ t: fromYmd(x.date).getTime(), v: x[k] }));
+  const trend = k => { const p = pts(k); if (p.length < 2) return ''; const last = p.filter(q => q.t > p[p.length - 1].t - 7 * DAY), prev = p.filter(q => q.t <= p[p.length - 1].t - 7 * DAY && q.t > p[p.length - 1].t - 14 * DAY);
+    if (!prev.length) return ''; const a = last.reduce((s, q) => s + q.v, 0) / last.length - prev.reduce((s, q) => s + q.v, 0) / prev.length;
+    return `<span class="r">${a > 0 ? '+' : ''}${a.toFixed(1)} vs previous week</span>`; };
+  return `<div class="sec fit"><div class="lbl">Today’s measurement</div>
+      <div class="row"><input id="fKg" class="sh-in" type="number" inputmode="decimal" step="0.1" placeholder="weight kg" value="${m.weight ?? ''}" style="max-width:150px">
+      <input id="fCm" class="sh-in" type="number" inputmode="decimal" step="0.5" placeholder="waist cm" value="${m.waist ?? ''}" style="max-width:150px">
+      <input id="fDate" class="sh-in" type="date" value="${td}" style="max-width:170px"><button class="btn primary" data-act="fsave">Save</button></div></div>
+    <div class="sec"><div class="lbl">Weight · kg${trend('weight')}</div>${lineChart(pts('weight'), 'Weight')}</div>
+    <div class="sec"><div class="lbl">Waist · cm${trend('waist')}</div>${lineChart(pts('waist'), 'Waist')}</div>
+    ${ms.length ? `<div class="sec"><div class="lbl">Log</div><ul class="res">${ms.slice(-10).reverse().map(x => `<li><span style="flex:1">${esc(dayLabel(x.date))}</span><span>${x.weight ? x.weight + ' kg' : '—'}</span><span style="width:70px;text-align:right">${x.waist ? x.waist + ' cm' : '—'}</span><button class="xbtn" data-act="mdel" data-id="${esc(x.id)}" title="Remove">${I.x}</button></li>`).join('')}</ul></div>` : ''}
+    <p class="empty" style="padding:4px 0 18px;font-size:14px">The line is the 7-day average — daily weight swings a lot; the average shows the real trend.</p>`;
+}
+/* time blocks that ended: ask "done?" */
+function blockOver() {
+  const now = localIso(new Date());
+  return S.todos.filter(t => isTask(t) && !t.done && t.scheduledEnd && t.scheduledEnd <= now && t.blockAsked !== t.scheduled && t.scheduled.slice(0, 10) >= ymd(addDays(new Date(), -3)));
+}
+function blockOverHTML() {
+  return blockOver().map(t => `<div class="blockask" data-id="${esc(t.id)}"><div><b>Time block over</b><span>${esc(t.title)} · ${esc(t.scheduled.slice(11, 16))}–${esc(t.scheduledEnd.slice(11, 16))}</span></div>
+    <div class="row"><button class="btn ok" data-act="bdone">Done ✓</button><button class="btn" data-act="bresched">Plan again</button><button class="btn" data-act="bkeep">Not yet</button></div></div>`).join('');
+}
+/* by-zone widget on Today */
+function zoneWidgetHTML() {
+  const shown = new Set(viewItems('today').flatMap(g => g.items.map(t => t.id)));
+  const byZone = new Map();
+  const key = t => (t.deadline || '9999') + (t.due || '9999') + (t.prio ? '0' : '1');
+  S.todos.filter(t => isTask(t) && !t.done && !shown.has(t.id) && (t.tags || [])[0]).sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.createdAt - b.createdAt)
+    .forEach(t => { const z = t.tags[0]; if (!byZone.has(z)) byZone.set(z, []); byZone.get(z).push(t); });
+  if (!byZone.size) return '';
+  const rows = [...byZone.entries()].map(([z, ts]) => ts.slice(0, 3).map(t => {
+    const d = dlDays(t), meta = t.deadline ? `<span class="${d <= 2 ? 'od' : ''}">⚑ ${esc(d < 0 ? 'late' : d === 0 ? 'today' : dayLabel(t.deadline))}</span>` : t.due ? `<span>${esc(dayLabel(t.due))}</span>` : '';
+    return `<li class="zli" data-id="${esc(t.id)}" data-act="open" ${zstyle(z)}><span class="zsq"></span><span class="zlt">${esc(t.title)}</span>${meta}</li>`;
+  }).join('') + (ts.length > 3 ? `<li class="zmore" data-act="zone" data-z="${esc(z)}" ${zstyle(z)}>+${ts.length - 3} more in ${esc(z)}</li>` : '')).join('');
+  return `<div class="sec"><div class="lbl">Open in your zones</div><ul class="zlist">${rows}</ul></div>`;
 }
 
 /* ---------- render ---------- */
@@ -674,7 +829,9 @@ function metaFor(t) {
   const td = todayYmd(), od = !t.done && t.due && t.due < td, meta = [];
   if (kindOf(t) === 'inbox') { meta.push(`<span>${ago(t.createdAt)}</span>`); if (t.due) meta.push(`<span>${esc(dayLabel(t.due))}</span>`); }
   else if (t.due && (od || (S.view !== 'today' && S.view !== 'later') || t.done)) meta.push(`<span class="${od ? 'od' : ''}">${esc(dayLabel(t.due))}</span>`);
-  if (t.scheduled) meta.push(`<span class="sch">◷ ${esc(dayLabel(t.scheduled.slice(0, 10)))} ${esc(t.scheduled.slice(11, 16))}</span>`);
+  if (t.deadline && !t.done) { const d = dlDays(t); meta.push(`<span class="${d <= 2 ? 'od' : ''}">⚑ ${esc(dlLabel(t))}</span>`); }
+  if (t.est && !t.done) meta.push(`<span>~${estLabel(t.est)}</span>`);
+  if (t.scheduled) meta.push(`<span class="sch">◷ ${esc(dayLabel(t.scheduled.slice(0, 10)))} ${esc(t.scheduled.slice(11, 16))}${t.scheduledEnd ? '–' + esc(t.scheduledEnd.slice(11, 16)) : ''}</span>`);
   if (t.remindAt) meta.push(`<span class="sch">⏰ ${esc(dayLabel(t.remindAt.slice(0, 10)))} ${esc(t.remindAt.slice(11, 16))}</span>`);
   const st = stepsOf(t);
   if (st.length) { const d = st.filter(x => x.done).length; meta.push(`<span class="mbar"><i><b style="width:${Math.round(d / st.length * 100)}%"></b></i>${d}/${st.length}</span>`); }
@@ -719,7 +876,7 @@ function viewItems(view) {
     if (S.showDone) groups.push({ label: 'Completed', items: S.todos.filter(t => isTask(t) && t.done).sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 40) });
     return groups;
   }
-  if (view === 'zone' && S.zoneId) return [{ items: S.todos.filter(t => (t.tags || []).includes(S.zoneId) && !['idea', 'appt'].includes(kindOf(t)) && !t.done).sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : (a.due || '9999') > (b.due || '9999') ? 1 : (b.prio - a.prio) || (a.createdAt - b.createdAt)) }];
+  if (view === 'zone' && S.zoneId) return [{ items: S.todos.filter(t => (t.tags || []).includes(S.zoneId) && ['todo', 'inbox'].includes(kindOf(t)) && !t.done).sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : (a.due || '9999') > (b.due || '9999') ? 1 : (b.prio - a.prio) || (a.createdAt - b.createdAt)) }];
   return [];
 }
 const flatIds = () => viewItems(S.view).flatMap(g => g.items.map(t => t.id));
@@ -736,10 +893,11 @@ function moveSel(dir, keepIfMissing) {
   if (keepIfMissing) { const j = i + 1 < ids.length ? i + 1 : i - 1; S.selId = j >= 0 ? ids[j] : null; return; }
   S.selId = ids[Math.max(0, Math.min(ids.length - 1, i + dir))];
 }
+const overdueTasks = () => { const td = todayYmd(); return S.todos.filter(t => isTask(t) && !t.done && t.due && t.due < td).sort((a, b) => a.due < b.due ? -1 : 1); };
 function toteCandidates() {
   const td = todayYmd();
-  return S.todos.filter(t => isTask(t) && !t.done && ((t.due && t.due <= td) || idleDays(t) >= 3 || (t.bumps || 0) >= 2))
-    .sort((a, b) => ((a.due && a.due < td) ? 0 : 1) - ((b.due && b.due < td) ? 0 : 1) || (b.bumps || 0) - (a.bumps || 0) || idleDays(b) - idleDays(a));
+  return S.todos.filter(t => isTask(t) && !t.done && !(t.due && t.due < td) && (idleDays(t) >= 3 || (t.bumps || 0) >= 2 || (t.deadline && dlDays(t) <= 2 && t.due !== td)))
+    .sort((a, b) => (dlDays(a) ?? 99) - (dlDays(b) ?? 99) || (b.bumps || 0) - (a.bumps || 0) || idleDays(b) - idleDays(a));
 }
 const reviewDue = () => S.settingsLoaded && S.settings.lastReview !== todayYmd();
 const groupsHTML = groups => groups.filter(g => g.items.length).map(g => `<div class="sec">${g.label ? `<div class="lbl ${g.cls || ''}">${esc(g.label)}</div>` : ''}<ul class="list">${g.items.map(todoRow).join('')}</ul></div>`).join('');
@@ -749,11 +907,13 @@ function renderMain() {
   if (S.selId && !flatIds().includes(S.selId)) S.selId = null;
   let html = '';
   if (S.view === 'today') {
-    const banner = reviewDue() && S.loaded ? `<div class="rvbanner"><div><b>☀ Morning review</b><span>${c.inbox} to sort · ${toteCandidates().length} to check</span></div><button class="btn primary" data-act="review">Start</button></div>` : '';
+    const banner = reviewDue() && S.loaded ? `<div class="rvbanner"><div><b>☀ Morning review</b><span>${[c.overdue && c.overdue + ' left behind', c.inbox && c.inbox + ' to sort', toteCandidates().length && toteCandidates().length + ' to check'].filter(Boolean).join(' · ') || 'plan your day'}</span></div><button class="btn primary" data-act="review">Start</button></div>` : '';
     const groups = viewItems('today'), total = groups.reduce((n, g) => n + g.items.length, 0);
     const tasks = !S.loaded ? '<div class="empty">Loading…</div>' : total ? groupsHTML(groups)
       : `<div class="empty"><b>Nothing due today.</b>${c.inbox ? `${c.inbox} capture${c.inbox > 1 ? 's' : ''} waiting in the Inbox.` : 'Capture whatever comes to mind above.'}</div>`;
-    html = `${banner}<div class="split"><div>${nextUpLine()}${tasks}</div><div>${agendaHTML()}</div></div>`;
+    const rs = S.todos.filter(isRoutine).filter(routineToday).sort((a, b) => a.createdAt - b.createdAt);
+    const routines = (weighWanted() || rs.length) ? `<div class="sec"><div class="lbl">Routine</div><ul class="list">${weighWanted() ? weighRow() : ''}${rs.map(routineRow).join('')}</ul></div>` : '';
+    html = `${banner}${blockOverHTML()}<div class="split"><div>${nextUpLine()}${routines}${tasks}</div><div>${agendaHTML()}${zoneWidgetHTML()}</div></div>`;
   } else if (S.view === 'inbox') {
     const items = viewItems('inbox')[0].items;
     html = `<div class="lbl">Inbox${items.length ? ` · ${items.length}` : ''}${items.length ? '<span class="r"><button class="linkbtn" data-act="review">Sort now →</button></span>' : ''}</div>
@@ -836,15 +996,16 @@ function weekHTML() {
 
 /* ---------- capture box: preview + post-save card ---------- */
 const addInput = $('#addInput'), drop = $('#drop');
-const KINDS = ['inbox', 'todo', 'appt', 'idea'];
-const KLABEL = { inbox: 'Inbox', todo: 'To-do', appt: 'Appointment', idea: 'Idea' };
+const KINDS = ['inbox', 'todo', 'appt', 'routine', 'idea'];
+const KLABEL = { inbox: 'Inbox', todo: 'To-do', appt: 'Appointment', routine: 'Routine', idea: 'Idea' };
 function renderPreview() {
   const v = addInput.value.trim();
   if (!v) { if (!S.capId) drop.hidden = true; return; }
   S.capId = null;
   const p = parseQuick(v), kind = S.forceKind || p.kind, bits = [];
   if (kind === 'appt') { bits.push(p.start ? `${dayLabel(ymd(p.start))} · ${hm(p.start)}–${hm(p.end)}` : p.allDay ? `${dayLabel(ymd(p.due || new Date()))} · all day` : `${dayLabel(ymd(p.due || new Date()))} · set the time after`); if (mcp) bits.push('+ Google Calendar'); }
-  else if (kind === 'todo') bits.push(p.due ? dayLabel(ymd(p.due)) : 'Anytime');
+  else if (kind === 'todo') { bits.push(p.due ? dayLabel(ymd(p.due)) : 'Anytime'); if (p.deadline) bits.push('⚑ ' + dayLabel(ymd(p.deadline))); if (p.est) bits.push('~' + estLabel(p.est)); }
+  else if (kind === 'routine') bits.push('repeats ' + repLabel(p.rep || [0, 1, 2, 3, 4, 5, 6]));
   else if (kind === 'inbox') bits.push('sort it later');
   if (p.tags.length) { const z = findZone(p.tags[0]); bits.push(z ? `<span class="zdot" ${zstyle(z)}></span>${esc(z)}` : `new zone “${esc(p.tags[0].replace(/[-_]+/g, ' '))}”`); }
   if (p.prio) bits.push('priority');
@@ -869,8 +1030,12 @@ function renderCard(parsed) {
       <button class="chip${t.due === tm ? ' on' : ''}" data-c="due" data-v="${tm}">Tomorrow</button>
       <button class="chip${!t.due ? ' on' : ''}" data-c="due" data-v="">Anytime</button>
       <input type="date" class="cc-in sm" data-c="duepick" value="${esc(t.due || '')}" aria-label="Pick a day"></div>
+      <div class="cc-row"><span class="cc-l">Deadline</span><input type="date" class="cc-in sm" data-c="dlpick" value="${esc(t.deadline || '')}" aria-label="Deadline">${t.deadline ? '<button class="chip" data-c="dlclear">No deadline</button>' : '<span class="cc-hint">optional — when it really must be done</span>'}</div>
+      <div class="cc-row"><span class="cc-l">Takes</span>${[15, 30, 60, 120, 240].map(m => `<button class="chip${t.est === m ? ' on' : ''}" data-c="est" data-v="${m}">${estLabel(m)}</button>`).join('')}</div>
       <div class="cc-row"><span class="cc-l">Done when</span><input class="cc-in" data-c="exit" value="${esc(t.exit || '')}" placeholder="the test that ends it — e.g. “draft sent for feedback”"></div>`;
   }
+  if (k === 'routine') rows += `<div class="cc-row"><span class="cc-l">Repeats</span>${WEEK_ORDER.map(d => `<button class="chip day${(t.rep || []).includes(d) ? ' on' : ''}" data-c="rday" data-d="${d}">${DOW[d]}</button>`).join('')}
+      <button class="chip" data-c="rpreset" data-v="all">Every day</button><button class="chip" data-c="rpreset" data-v="wk">Weekdays</button></div>`;
   if (k === 'appt') {
     rows += `<div class="cc-row"><span class="cc-l">When</span><input type="date" class="cc-in sm" data-c="adate" value="${esc(t.due || td)}" aria-label="Date">
       <input type="time" class="cc-in sm" data-c="astart" value="${esc(t.start || '')}" step="300" aria-label="Start"><span class="cc-hint">to</span>
@@ -898,6 +1063,10 @@ drop.addEventListener('click', e => {
     case 'tocal': syncAppt(id); break;
     case 'due': setDue(id, a.dataset.v || null, { silent: true }); break;
     case 'folder': patch(id, { tags: (t.tags || [])[0] === a.dataset.v ? [] : [a.dataset.v] }); break;
+    case 'est': patch(id, { est: t.est === +a.dataset.v ? null : +a.dataset.v }); break;
+    case 'dlclear': patch(id, { deadline: null }); break;
+    case 'rday': { const d = +a.dataset.d, r = new Set(t.rep || []); r.has(d) ? r.delete(d) : r.add(d); if (!r.size) return; patch(id, { rep: [...r].sort() }); break; }
+    case 'rpreset': patch(id, { rep: a.dataset.v === 'all' ? [0, 1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5] }); break;
     case 'addcal': { const [h, m] = t.time.split(':'); const s = fromYmd(t.due); s.setHours(+h, +m, 0, 0);
       createEvent({ title: t.title, start: s, end: new Date(s.getTime() + 36e5) }).then(r => { if (r) { patch(id, { scheduled: localIso(s), eventId: typeof r === 'string' ? r : null }); if (S.capId === id) renderCard(); } }); return; }
     case 'block': closeCard(); openSchedule(id, addInput); return;
@@ -911,6 +1080,7 @@ drop.addEventListener('change', e => {
   const a = e.target.closest('[data-c]'); if (!a || !S.capId) return;
   const id = S.capId, c = a.dataset.c, v = a.value.trim();
   if (c === 'duepick' && v) { setDue(id, v, { silent: true }); renderCard(); }
+  if (c === 'dlpick') { patch(id, { deadline: v || null, kind: 'todo' }); renderCard(); }
   if (c === 'adate' || c === 'astart' || c === 'aend') { editApptField(id, { adate: 'due', astart: 'start', aend: 'end' }[c], v); renderCard(); }
   if (c === 'exit') patch(id, { exit: v || null }, { quiet: true });
   if (c === 'body') patch(id, { body: v || null }, { quiet: true });
@@ -969,10 +1139,10 @@ function openSchedule(id, anchor) {
   if (t.time) { const [h, m] = t.time.split(':'); start = new Date(d); start.setHours(+h, +m, 0, 0); }
   else if (ymd(d) === todayYmd()) { start = new Date(now); start.setMinutes(now.getMinutes() < 30 ? 30 : 60, 0, 0); }
   else { start = new Date(d); start.setHours(9, 0, 0, 0); }
-  let dur = 60;
-  const p = openPop(`<h3>${esc(t.title)}</h3><div class="pmeta">Block time on Google Calendar</div>
+  let dur = [15, 30, 60, 90, 120, 240].includes(t.est) ? t.est : 60;
+  const p = openPop(`<h3>${esc(t.title)}</h3><div class="pmeta">Block time on Google Calendar — when it ends, Flow asks if it’s done</div>
     <div class="prow"><input type="date" id="sDate" value="${ymd(start)}"><input type="time" id="sTime" value="${hm(start)}" step="900"></div>
-    <div class="durs">${[15, 30, 60, 90, 120].map(m => `<button class="dur${m === dur ? ' on' : ''}" data-m="${m}">${m < 60 ? m + 'm' : m / 60 + 'h'}</button>`).join('')}</div>
+    <div class="durs">${[15, 30, 60, 90, 120, 240].map(m => `<button class="dur${m === dur ? ' on' : ''}" data-m="${m}">${estLabel(m)}</button>`).join('')}</div>
     <div class="pacts"><button class="btn" data-x="cancel">Cancel</button><button class="btn primary" data-x="go">Add to calendar</button></div>`, anchor);
   p.querySelectorAll('.dur').forEach(b => b.addEventListener('click', () => { dur = +b.dataset.m; p.querySelectorAll('.dur').forEach(x => x.classList.toggle('on', x === b)); }));
   const go = async () => {
@@ -980,7 +1150,7 @@ function openSchedule(id, anchor) {
     const s = fromYmd(dv); const [h, m] = tv.split(':'); s.setHours(+h, +m, 0, 0);
     closePop();
     const res = await createEvent({ title: t.title, start: s, end: new Date(s.getTime() + dur * 6e4) });
-    if (res) { patch(id, { scheduled: localIso(s), eventId: typeof res === 'string' ? res : null, due: ymd(s), kind: 'todo' }); if (S.detailId === id) renderDetail(); }
+    if (res) { patch(id, { scheduled: localIso(s), scheduledEnd: localIso(new Date(s.getTime() + dur * 6e4)), blockAsked: null, eventId: typeof res === 'string' ? res : null, due: ymd(s), kind: 'todo' }); if (S.detailId === id) renderDetail(); }
   };
   p.querySelector('[data-x=go]').addEventListener('click', go);
   p.querySelector('[data-x=cancel]').addEventListener('click', closePop);
@@ -1062,19 +1232,32 @@ function renderDetail() {
       ${st.length ? `<div class="bigbar"><b style="width:${Math.round(dn / st.length * 100)}%"></b></div>` : ''}
       <ul class="steps">${st.map(s => `<li class="step${s.done ? ' done' : ''}" data-step="${esc(s.id)}"><button class="check${s.done ? ' on' : ''}" data-s="step"></button><span>${esc(s.t)}</span><button class="xbtn" data-s="delstep" title="Remove">${I.x}</button></li>`).join('')}</ul>
       <input class="sh-in" data-s="addstep" id="addStep" placeholder="${st.length ? 'Add a step…' : 'Smallest next step…'}"></div>
-    <div class="sh-sec"><div class="sh-l">When</div><div class="checkins">
+    <div class="sh-sec"><div class="sh-l">Plan · when you’ll work on it</div><div class="checkins">
       <button class="chip${t.due === td ? ' on' : ''}" data-s="due" data-v="${td}">Today</button>
       <button class="chip${t.due === tm ? ' on' : ''}" data-s="due" data-v="${tm}">Tomorrow</button>
       <button class="chip${!t.due ? ' on' : ''}" data-s="due" data-v="">Anytime</button>
       <input type="date" class="cc-in sm" data-s="duepick" value="${esc(t.due || '')}">
-      <button class="chip${t.focus === td ? ' on' : ''}" data-s="focus">★ Focus today</button></div></div>
-    <div class="sh-sec"><div class="sh-l">Calendar <small>optional</small></div><div class="checkins">
-      ${t.scheduled ? `<span class="sig">◷ ${esc(dayLabel(t.scheduled.slice(0, 10)))} ${esc(t.scheduled.slice(11, 16))}</span>` : ''}<button class="chip" data-s="block">Block time to work on it…</button>
+      <button class="chip${t.focus === td ? ' on' : ''}" data-s="focus">★ Focus today</button></div>
+      <div class="checkins" style="margin-top:8px">${t.scheduled ? `<span class="sig">◷ ${esc(dayLabel(t.scheduled.slice(0, 10)))} ${esc(t.scheduled.slice(11, 16))}${t.scheduledEnd ? '–' + esc(t.scheduledEnd.slice(11, 16)) : ''}</span>` : ''}<button class="chip" data-s="block">${t.scheduled ? 'Move time block…' : 'Block a time slot…'}</button></div></div>
+    <div class="sh-sec"><div class="sh-l">Deadline <small>when it really must be done</small></div><div class="checkins">
+      <input type="date" class="cc-in sm" data-s="dlpick" value="${esc(t.deadline || '')}">${t.deadline ? `<span class="sig${dlDays(t) <= 2 ? ' warn' : ''}">${esc(dlLabel(t))}</span><button class="chip" data-s="dlclear">No deadline</button>` : ''}</div></div>
+    <div class="sh-sec"><div class="sh-l">Takes about</div><div class="checkins">${[15, 30, 60, 120, 240].map(m => `<button class="chip${t.est === m ? ' on' : ''}" data-s="est" data-v="${m}">${estLabel(m)}</button>`).join('')}</div></div>
+    <div class="sh-sec"><div class="sh-l">Repeat</div><div class="checkins"><button class="chip on">Never</button><button class="chip" data-s="torout" data-v="all">Every day</button><button class="chip" data-s="torout" data-v="wk">Weekdays</button><button class="chip" data-s="torout" data-v="pick">Some days…</button></div></div>
+    <div class="sh-sec"><div class="sh-l">Reminder <small>optional</small></div><div class="checkins">
       ${t.remindAt ? `<span class="sig">⏰ ${esc(dayLabel(t.remindAt.slice(0, 10)))} ${esc(t.remindAt.slice(11, 16))}</span>` : '<button class="chip" data-s="showremind">Remind me…</button>'}</div>
       <div class="checkins" id="shRemind" hidden style="margin-top:8px"><input type="date" class="cc-in sm" id="shRd" value="${esc(t.due && t.due >= td ? t.due : td)}"><input type="time" class="cc-in sm" id="shRt" value="09:00"><button class="chip go" data-s="remind">Set reminder</button></div></div>
     ${folderRow}
     ${t.done ? '' : `<div class="sh-sec"><div class="sh-l">Check in</div><div class="checkins"><button class="btn" data-s="progress">↗ Made progress</button><button class="btn" data-s="stuck">Stuck</button><button class="btn ok" data-s="done">✓ Done — exit</button></div>
       ${hist ? `<div class="hist">${hist}</div>` : ''}</div>`}`;
+  } else if (k === 'routine') {
+    const done = !!(t.doneDates || {})[td], st = routineStreak(t);
+    const last14 = Array.from({ length: 14 }, (_, i) => addDays(new Date(), i - 13)).map(d => `<span class="rd${(t.rep || []).includes(d.getDay()) ? '' : ' off'}${(t.doneDates || {})[ymd(d)] ? ' on' : ''}" title="${ymd(d)}"></span>`).join('');
+    html += `<div class="signals"><span class="sig">↻ ${esc(repLabel(t.rep))}</span>${st >= 1 ? `<span class="sig">${st}-day streak</span>` : ''}</div>
+      <div class="sh-sec"><div class="sh-l">Last two weeks</div><div class="rdays">${last14}</div></div>
+      <div class="sh-sec"><div class="sh-l">Repeats on</div><div class="checkins">${WEEK_ORDER.map(d => `<button class="chip day${(t.rep || []).includes(d) ? ' on' : ''}" data-s="rday" data-d="${d}">${DOW[d]}</button>`).join('')}
+        <button class="chip" data-s="rpreset" data-v="all">Every day</button><button class="chip" data-s="rpreset" data-v="wk">Weekdays</button></div></div>
+      ${folderRow}
+      <div class="sh-sec"><div class="checkins"><button class="btn${done ? '' : ' ok'}" data-s="rtoday">${done ? 'Undo today' : '✓ Done today'}</button><button class="btn" data-s="kind" data-v="todo">Stop repeating</button></div></div>`;
   } else if (k === 'appt') {
     html += `<div class="sh-sec"><div class="sh-l">When</div><div class="checkins"><input type="date" class="cc-in sm" data-s="adate" value="${esc(t.due || td)}" aria-label="Date">
       <input type="time" class="cc-in sm" data-s="astart" value="${esc(t.start || '')}" step="300" aria-label="Start"><span class="cc-hint">to</span>
@@ -1103,6 +1286,12 @@ function onSheetClick(e) {
     case 'folder': patch(id, { tags: (t.tags || [])[0] === a.dataset.v ? [] : [a.dataset.v] }); break;
     case 'due': setDue(id, a.dataset.v || null, { silent: true }); break;
     case 'focus': toggleFocus(id); break;
+    case 'est': patch(id, { est: t.est === +a.dataset.v ? null : +a.dataset.v }); break;
+    case 'dlclear': patch(id, { deadline: null }); break;
+    case 'torout': patch(id, { kind: 'routine', rep: a.dataset.v === 'all' ? [0, 1, 2, 3, 4, 5, 6] : a.dataset.v === 'wk' ? [1, 2, 3, 4, 5] : [new Date().getDay()], doneDates: {}, due: null }); break;
+    case 'rday': { const d = +a.dataset.d, r = new Set(t.rep || []); r.has(d) ? r.delete(d) : r.add(d); if (!r.size) return; patch(id, { rep: [...r].sort() }); break; }
+    case 'rpreset': patch(id, { rep: a.dataset.v === 'all' ? [0, 1, 2, 3, 4, 5, 6] : [1, 2, 3, 4, 5] }); break;
+    case 'rtoday': toggleRoutine(id); break;
     case 'step': { const steps = stepsOf(t).map(x => x.id === li.dataset.step ? { ...x, done: !x.done } : x); const nowDone = steps.find(x => x.id === li.dataset.step).done;
       patch(id, nowDone ? { steps, progressAt: Date.now() } : { steps });
       if (nowDone && steps.every(x => x.done) && !t.done) toast('All steps done — does it pass the “done when” test?'); break; }
@@ -1124,6 +1313,7 @@ function onSheetChange(e) {
   if (s === 'exit') patch(id, { exit: v || null }, { quiet: true });
   if (s === 'body') patch(id, { body: a.value || null }, { quiet: true });
   if (s === 'duepick' && v) { setDue(id, v, { silent: true }); renderDetail(); }
+  if (s === 'dlpick') { patch(id, { deadline: v || null }); renderDetail(); }
   if (s === 'adate' || s === 'astart' || s === 'aend') { editApptField(id, { adate: 'due', astart: 'start', aend: 'end' }[s], v); renderDetail(); }
   if (s === 'title' && isAppt(t) && t.onCal && v && v !== t.title) setTimeout(() => updateApptCal(S.todos.find(x => x.id === id)), 0);
   if (s === 'newfolder' && v) { const nz = slugify(v); if (nz) { const z = folders().find(x => znorm(x) === znorm(nz)) || (putZone(nz, {}), nz); patch(id, { tags: [z] }); } renderDetail(); }
@@ -1145,8 +1335,9 @@ let RV = null, rvEl = null, rvScrim = null;
 function startReview() {
   closeDetail(); closePop();
   const inbox = S.todos.filter(t => kindOf(t) === 'inbox').sort((a, b) => a.createdAt - b.createdAt).slice(0, 15);
-  const tote = toteCandidates().slice(0, 8);
-  RV = { steps: [{ k: 'intro' }, ...inbox.map(t => ({ k: 'inbox', id: t.id })), ...tote.map(t => ({ k: 'tote', id: t.id })), { k: 'focus' }, { k: 'end' }], i: 0, phase: 'test', n: { sorted: 0, done: 0, moved: 0, steps: 0 } };
+  const tote = toteCandidates().slice(0, 8), od = overdueTasks().slice(0, 25);
+  const weigh = weighWanted() && !measureOn(todayYmd()) ? [{ k: 'weigh' }] : [];
+  RV = { steps: [{ k: 'intro' }, ...weigh, ...od.map((t, i) => ({ k: 'overdue', id: t.id, first: i === 0, total: od.length })), ...inbox.map(t => ({ k: 'inbox', id: t.id })), ...tote.map(t => ({ k: 'tote', id: t.id })), { k: 'focus' }, { k: 'end' }], i: 0, phase: 'test', n: { sorted: 0, done: 0, moved: 0, steps: 0 } };
   rvScrim = document.createElement('div'); rvScrim.className = 'scrim dim'; rvScrim.style.zIndex = 47;
   rvEl = document.createElement('div'); rvEl.className = 'review'; rvEl.setAttribute('role', 'dialog');
   document.body.append(rvScrim, rvEl);
@@ -1166,12 +1357,27 @@ function renderReview() {
   if (st.k === 'intro') {
     const now = new Date(), its = dayItems(now), evs = its.filter(e => !e.allDay), ad = its.filter(e => e.allDay);
     const y = ymd(addDays(now, -1)), yDone = S.todos.filter(x => x.doneAt && ymd(new Date(x.doneAt)) === y).length;
-    const nIn = RV.steps.filter(s => s.k === 'inbox').length, nT = RV.steps.filter(s => s.k === 'tote').length;
+    const nIn = RV.steps.filter(s => s.k === 'inbox').length, nT = RV.steps.filter(s => s.k === 'tote').length, nO = RV.steps.filter(s => s.k === 'overdue').length;
     body = `<div class="rv-k">Good morning</div><h2 class="rv-h">${DAYS_L[now.getDay()]} ${now.getDate()} ${MON_L[now.getMonth()]}</h2>
-      <p class="rv-p">${yDone ? `Yesterday you finished ${yDone} task${yDone > 1 ? 's' : ''}. ` : ''}${nIn} capture${nIn === 1 ? '' : 's'} to sort, ${nT} task${nT === 1 ? '' : 's'} to check.</p>
+      <p class="rv-p">${yDone ? `Yesterday you finished ${yDone} task${yDone > 1 ? 's' : ''}. ` : ''}${[nO && `${nO} left behind`, `${nIn} capture${nIn === 1 ? '' : 's'} to sort`, `${nT} task${nT === 1 ? '' : 's'} to check`].filter(Boolean).join(', ')}.</p>
       ${evs.length || ad.length ? `<ul class="rv-list">${ad.map(e => `<li><span class="t">all day</span>${esc(e.title)}</li>`).join('')}${evs.map(e => `<li><span class="t">${hm(e.start)}</span>${esc(e.title)}</li>`).join('')}</ul>` : '<p class="rv-p">No appointments today — open space.</p>'}
       ${S.calState === 'ok' ? '' : `<p class="rv-p" style="font-size:14px">(${S.calState === 'loading' ? 'Google Calendar still loading…' : 'Google Calendar not connected — showing Flow appointments only.'})</p>`}
       <div class="rv-acts"><button class="btn primary full" data-r="next">Let’s go</button></div>`;
+  } else if (st.k === 'weigh') {
+    const last = measures().pop() || {};
+    body = `<div class="rv-k">Routine</div><h2 class="rv-h">Weigh-in</h2>
+      <p class="rv-p">${last.date ? `Last time (${esc(dayLabel(last.date).toLowerCase())}): ${[last.weight && last.weight + ' kg', last.waist && last.waist + ' cm'].filter(Boolean).join(' · ')}` : 'Weight and waist — it goes to your Fitness zone.'}</p>
+      <div class="checkins" style="margin-bottom:14px"><input id="rvKg" class="sh-in" type="number" inputmode="decimal" step="0.1" placeholder="kg" style="max-width:140px"><input id="rvCm" class="sh-in" type="number" inputmode="decimal" step="0.5" placeholder="waist cm" style="max-width:160px"></div>
+      <div class="rv-acts"><button class="btn primary" data-r="w-save">Save</button><button class="btn" data-r="next">Skip today</button></div>
+      <button class="rv-skip" data-r="w-never">Don’t ask me in the review</button>`;
+  } else if (st.k === 'overdue' && t) {
+    const left = RV.steps.slice(RV.i).filter(s => s.k === 'overdue').length;
+    body = `<div class="rv-k warn">Left behind</div><h2 class="rv-h">${esc(t.title)}</h2>
+      <p class="rv-p">Planned for ${esc(dayLabel(t.due).toLowerCase())}${t.deadline ? ` · ${esc(dlLabel(t))}` : ''}${(t.bumps || 0) >= 2 ? ` · postponed ${t.bumps}×` : ''}</p>
+      <div class="rv-acts"><button class="btn ok" data-r="o-done">Done already ✓</button><button class="btn primary" data-r="t-today">Today</button>
+      <button class="btn" data-r="t-tomorrow">Tomorrow</button><button class="btn" data-r="t-anytime">No date</button>
+      <button class="btn danger full" data-r="t-drop">Delete</button></div>
+      ${left > 1 ? `<button class="btn full" data-r="o-all" style="margin-top:10px;width:100%;height:46px">Move all ${left} to today</button>` : ''}`;
   } else if (st.k === 'inbox' && t) {
     const fs = folders().slice(0, 6);
     body = `<div class="rv-k">Sort the inbox</div><h2 class="rv-h">${esc(t.title)}</h2><p class="rv-p">Captured ${ago(t.createdAt)}. What is it?</p>
@@ -1181,7 +1387,8 @@ function renderReview() {
       ${fs.length ? `<p class="rv-p" style="margin:14px 0 6px;font-size:13px">File as an idea in a zone:</p><div class="checkins">${fs.map(f => `<button class="chip zc" data-r="in-idea" data-f="${esc(f)}" ${zstyle(f)}>${esc(f)}</button>`).join('')}</div>` : ''}`;
   } else if (st.k === 'tote' && t) {
     const steps = stepsOf(t), nx = steps.find(x => !x.done), idle = idleDays(t), why = [];
-    if (t.due && t.due < td) why.push(`overdue since ${dayLabel(t.due).toLowerCase()}`); else if (t.due === td) why.push('due today');
+    if (t.due && t.due < td) why.push(`overdue since ${dayLabel(t.due).toLowerCase()}`); else if (t.due === td) why.push('planned for today');
+    if (t.deadline && dlDays(t) <= 2) why.push(dlLabel(t));
     if (idle >= 3) why.push(`no progress for ${idle} days`);
     if ((t.bumps || 0) >= 2) why.push(`postponed ${t.bumps}×`);
     if (RV.phase === 'test') {
@@ -1243,6 +1450,12 @@ function onReviewClick(e) {
     return;
   }
   if (r === 'pick') { toggleFocus(a.dataset.id); renderReview(); return; }
+  if (r === 'w-save') { if (saveMeasure(td, rvEl.querySelector('#rvKg').value, rvEl.querySelector('#rvCm').value)) rvNext(); return; }
+  if (r === 'w-never') { saveSettings({ weighIn: false }); toast('Weigh-in removed from the review (re-enable it in the Fitness zone)'); rvNext(); return; }
+  if (r === 'o-all') {
+    let j = RV.i; while (j < RV.steps.length && RV.steps[j].k === 'overdue') { const it = S.todos.find(x => x.id === RV.steps[j].id); if (it) { patch(it.id, { due: td }, { quiet: true }); RV.n.moved++; } j++; }
+    render(); RV.i = j - 1; rvNext(); return;
+  }
   if (!t) { rvNext(); return; }
   switch (r) {
     case 'in-today': patch(t.id, { kind: 'todo', due: td }); RV.n.sorted++; break;
@@ -1250,6 +1463,7 @@ function onReviewClick(e) {
     case 'in-anytime': patch(t.id, { kind: 'todo', due: null }); RV.n.sorted++; break;
     case 'in-idea': patch(t.id, { kind: 'idea', ...(a.dataset.f ? { tags: [a.dataset.f] } : {}) }); RV.n.sorted++; break;
     case 'in-del': remove(t.id); RV.n.sorted++; break;
+    case 'o-done': patch(t.id, { done: true, doneAt: Date.now(), progressAt: Date.now() }); RV.n.done++; break;
     case 't-done': rvSaveInputs(t); patch(t.id, { done: true, doneAt: Date.now(), progressAt: Date.now() }); RV.n.done++; break;
     case 't-no': rvSaveInputs(t); RV.phase = 'operate'; renderReview(); return;
     case 't-today': rvSaveInputs(t); if (t.due !== td) setDue(t.id, td, { silent: true }); RV.n.moved++; break;
@@ -1283,6 +1497,14 @@ document.addEventListener('click', e => {
     case 'view': setView(a.dataset.view); break;
     case 'folder': S.folder = a.dataset.f; renderMain(); break;
     case 'zone': e.stopPropagation(); openZone(a.dataset.z); break;
+    case 'rtoggle': toggleRoutine(id); break;
+    case 'weigh': openWeigh(a); break;
+    case 'bdone': { const t = S.todos.find(x => x.id === id); if (t) { patch(id, { blockAsked: t.scheduled, done: true, doneAt: Date.now(), progressAt: Date.now() }); toast('Done ✓'); } break; }
+    case 'bkeep': { const t = S.todos.find(x => x.id === id); if (t) patch(id, { blockAsked: t.scheduled }); break; }
+    case 'bresched': { const t = S.todos.find(x => x.id === id); if (t) { patch(id, { blockAsked: t.scheduled }); openSchedule(id, a); } break; }
+    case 'fsave': if (saveMeasure($('#fDate').value || todayYmd(), $('#fKg').value, $('#fCm').value)) renderMain(); break;
+    case 'mdel': { const m = S.todos.find(x => x.id === id); remove(id); toast('Measurement removed', () => m && put({ ...m })); break; }
+    case 'weighon': saveSettings({ weighIn: true }); renderMain(); toast('The morning review will ask for your weigh-in'); break;
     case 'zcolor': putZone(S.zoneId, { color: a.dataset.c }); renderMain(); break;
     case 'noop': return;
     case 'dellink': { const d = zoneDoc(S.zoneId) || {}; putZone(S.zoneId, { links: (d.links || []).filter(l => l.id !== a.dataset.lid) }); renderMain(); break; }
@@ -1344,6 +1566,7 @@ document.addEventListener('keydown', e => {
     if (popEl) { closePop(); return; } if (rvEl) { closeReview(); return; } if (sheetEl) { closeDetail(); return; }
     if (!$('#help').hidden) { $('#help').hidden = true; return; } if (S.selId) { S.selId = null; renderMain(); } return;
   }
+  if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('ztile')) { openZone(e.target.dataset.z); return; }
   if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable || popEl || sheetEl || rvEl) return;
   if (e.metaKey || e.altKey) return;
   if (e.ctrlKey) { if (e.key === 'z') { e.preventDefault(); doUndo(); } return; }
@@ -1373,7 +1596,7 @@ document.addEventListener('keydown', e => {
 let sw = null, swEnded = 0;
 document.addEventListener('pointerdown', e => {
   if (e.pointerType !== 'touch') return;
-  const row = e.target.closest('#main .todo'); if (!row || e.target.closest('input')) return;
+  const row = e.target.closest('#main .todo'); if (!row || !row.dataset.id || row.classList.contains('routine') || e.target.closest('input')) return;
   sw = { row, id: row.dataset.id, x0: e.clientX, y0: e.clientY, dx: 0, active: false };
 }, { passive: true });
 document.addEventListener('pointermove', e => {
