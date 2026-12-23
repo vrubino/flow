@@ -704,8 +704,44 @@ function saveMeasure(date, kg, cm) {
   ensureFitnessZone();
   const prev = measureOn(date) || {};
   put({ id: 'm' + date.replace(/-/g, ''), kind: 'measure', date, weight: w > 0 ? w : prev.weight ?? null, waist: c > 0 ? c : prev.waist ?? null, createdAt: prev.createdAt || Date.now() }, { quiet: true });
-  if (S.settings.weighIn === undefined) saveSettings({ weighIn: true });
   render(); toast(`Saved · ${w > 0 ? w + ' kg' : ''}${w > 0 && c > 0 ? ' · ' : ''}${c > 0 ? c + ' cm' : ''}`);
+  return true;
+}
+/* paste past measurements: one per line, "day/month  weight  waist" */
+function parseMeasures(text, now = new Date()) {
+  const rows = [], bad = []; let dup = 0;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim(); if (!line) continue;
+    const m = line.match(/^(\d{1,2})[.\/,-](\d{1,2})(?:[.\/,-](\d{4}|\d{2}))?[\s;:]+(\d{2,3}(?:[.,]\d+)?)\s*(?:kg)?(?:[\s;]+(\d{2,3}(?:[.,]\d+)?)\s*(?:cm)?)?$/i);
+    if (!m) { bad.push(line); continue; }
+    const d = +m[1], mo = +m[2], today = startOfDay(now);
+    const at = y => { const x = new Date(y, mo - 1, d); return x.getMonth() === mo - 1 && x.getDate() === d ? x : null; };
+    let y = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : 0;
+    if (y > now.getFullYear() || y < now.getFullYear() - 10) y = 0; // no year, or a stray ".00"
+    let dt = at(y || now.getFullYear()); if (!y && dt && dt > today) dt = at(now.getFullYear() - 1);
+    const w = parseFloat(m[4].replace(',', '.')), c = m[5] ? parseFloat(m[5].replace(',', '.')) : null;
+    if (!dt || dt > today) { bad.push(line); continue; }
+    const date = ymd(dt), same = rows.find(r => r.date === date);
+    if (same) { dup++; same.weight = w; if (c) same.waist = c; } else rows.push({ date, weight: w, waist: c });
+  }
+  rows.sort((a, b) => a.date < b.date ? -1 : 1);
+  return { rows, bad, dup };
+}
+function importNote(text) {
+  const { rows, bad, dup } = parseMeasures(text); if (!rows.length && !bad.length) return '';
+  const over = rows.filter(r => measureOn(r.date)).length;
+  return (rows.length ? `<b>${rows.length} day${rows.length > 1 ? 's' : ''}</b>, ${esc(dayLabel(rows[0].date))} – ${esc(dayLabel(rows[rows.length - 1].date))}` : 'No measurements found')
+    + (dup ? ` · ${dup} repeated date${dup > 1 ? 's' : ''} merged` : '') + (over ? ` · ${over} already logged, will be updated` : '')
+    + (bad.length ? `<br><span style="color:var(--warn)">Can’t read: ${bad.slice(0, 5).map(esc).join(' · ')}${bad.length > 5 ? ' …' : ''}</span>` : '');
+}
+function importMeasures(text) {
+  const { rows } = parseMeasures(text); if (!rows.length) { toast('No measurements found'); return false; }
+  ensureFitnessZone();
+  const before = rows.map(r => [r.date, measureOn(r.date)]);
+  rows.forEach(r => { const prev = measureOn(r.date) || {};
+    put({ id: prev.id || 'm' + r.date.replace(/-/g, ''), kind: 'measure', date: r.date, weight: r.weight, waist: r.waist ?? prev.waist ?? null, createdAt: prev.createdAt || Date.now() }, { quiet: true }); });
+  render();
+  toast(`${rows.length} measurements added`, () => { before.forEach(([d, old]) => old ? put({ ...old }, { quiet: true }) : remove('m' + d.replace(/-/g, ''), { quiet: true })); render(); });
   return true;
 }
 const weighWanted = () => S.settings.weighIn !== false;
@@ -752,7 +788,10 @@ function fitnessHTML() {
   return `<div class="sec fit"><div class="lbl">Today’s measurement</div>
       <div class="row"><input id="fKg" class="sh-in" type="number" inputmode="decimal" step="0.1" placeholder="weight kg" value="${m.weight ?? ''}" style="max-width:150px">
       <input id="fCm" class="sh-in" type="number" inputmode="decimal" step="0.5" placeholder="waist cm" value="${m.waist ?? ''}" style="max-width:150px">
-      <input id="fDate" class="sh-in" type="date" value="${td}" style="max-width:170px"><button class="btn primary" data-act="fsave">Save</button></div></div>
+      <input id="fDate" class="sh-in" type="date" value="${td}" style="max-width:170px"><button class="btn primary" data-act="fsave">Save</button></div>
+      <details class="fimp"><summary>Paste past measurements</summary>
+        <textarea id="fPaste" class="sh-in" rows="7" placeholder="One per line: day/month, weight, waist&#10;4/11 65,2 88&#10;6/11 65,1"></textarea>
+        <div class="pmeta" id="fNote" style="font-size:14px;margin:8px 0"></div><button class="btn primary" data-act="fimport">Add to history</button></details></div>
     <div class="sec"><div class="lbl">Weight · kg${trend('weight')}</div>${lineChart(pts('weight'), 'Weight')}</div>
     <div class="sec"><div class="lbl">Waist · cm${trend('waist')}</div>${lineChart(pts('waist'), 'Waist')}</div>
     ${ms.length ? `<div class="sec"><div class="lbl">Log</div><ul class="res">${ms.slice(-10).reverse().map(x => `<li><span style="flex:1">${esc(dayLabel(x.date))}</span><span>${x.weight ? x.weight + ' kg' : '—'}</span><span style="width:70px;text-align:right">${x.waist ? x.waist + ' cm' : '—'}</span><button class="xbtn" data-act="mdel" data-id="${esc(x.id)}" title="Remove">${I.x}</button></li>`).join('')}</ul></div>` : ''}
@@ -1503,6 +1542,7 @@ document.addEventListener('click', e => {
     case 'bkeep': { const t = S.todos.find(x => x.id === id); if (t) patch(id, { blockAsked: t.scheduled }); break; }
     case 'bresched': { const t = S.todos.find(x => x.id === id); if (t) { patch(id, { blockAsked: t.scheduled }); openSchedule(id, a); } break; }
     case 'fsave': if (saveMeasure($('#fDate').value || todayYmd(), $('#fKg').value, $('#fCm').value)) renderMain(); break;
+    case 'fimport': if (importMeasures($('#fPaste').value)) renderMain(); break;
     case 'mdel': { const m = S.todos.find(x => x.id === id); remove(id); toast('Measurement removed', () => m && put({ ...m })); break; }
     case 'weighon': saveSettings({ weighIn: true }); renderMain(); toast('The morning review will ask for your weigh-in'); break;
     case 'zcolor': putZone(S.zoneId, { color: a.dataset.c }); renderMain(); break;
@@ -1648,3 +1688,4 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && todayYmd() !== lastDay) { lastDay = todayYmd(); S.weekStart = startOfWeek(new Date()); watchCal(); render(); }
 });
 window.addEventListener('hashchange', () => { if (location.hash === '#review' && !rvEl && S.loaded) startReview(); });
+document.addEventListener('input', e => { if (e.target.id === 'fPaste') $('#fNote').innerHTML = importNote(e.target.value); });
